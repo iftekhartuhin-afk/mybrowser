@@ -1,0 +1,403 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p MyBrowser
+          cat > MyBrowser/settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MyBrowser"
+          include(":app")
+          EOF_FILE
+          mkdir -p MyBrowser
+          cat > MyBrowser/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p MyBrowser
+          cat > MyBrowser/gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p MyBrowser/app
+          cat > MyBrowser/app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.mybrowser.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.mybrowser.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p MyBrowser/app/src/main
+          cat > MyBrowser/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="MyBrowser"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="http" />
+                          <data android:scheme="https" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p MyBrowser/app/src/main/java/com/mybrowser/app
+          cat > MyBrowser/app/src/main/java/com/mybrowser/app/MainActivity.kt <<'EOF_FILE'
+          package com.mybrowser.app
+
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.DownloadManager
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.webkit.*
+          import android.widget.*
+          import java.io.ByteArrayInputStream
+
+          class MainActivity : Activity() {
+
+              private class Tab(val web: WebView, var title: String = "New tab")
+
+              private val tabs = mutableListOf<Tab>()
+              private var current = -1
+              private lateinit var container: FrameLayout
+              private lateinit var urlBar: EditText
+              private lateinit var progress: ProgressBar
+
+              private var privateMode = true      // ধরে নেওয়া হলো: প্রাইভেট মোড চালু
+              private var desktopMode = false
+              private var blockTrackers = true
+
+              private val home = "https://duckduckgo.com"
+
+              // সহজ ট্র্যাকার/বিজ্ঞাপন ব্লকলিস্ট — পরে বাড়ানো যাবে
+              private val blocked = setOf(
+                  "doubleclick.net", "googlesyndication.com", "google-analytics.com",
+                  "googletagmanager.com", "googleadservices.com", "adservice.google.com",
+                  "facebook.net", "connect.facebook.net", "ads.twitter.com",
+                  "scorecardresearch.com", "taboola.com", "outbrain.com",
+                  "adnxs.com", "criteo.com", "hotjar.com", "mixpanel.com"
+              )
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+                  val startUrl = intent?.data?.toString() ?: home
+                  newTab(startUrl)
+              }
+
+              // ---------- UI ----------
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
+                      setBackgroundColor(Color.parseColor("#F1F3F4"))
+                  }
+                  urlBar = EditText(this).apply {
+                      setSingleLine()
+                      hint = "সার্চ করুন বা ঠিকানা লিখুন"
+                      imeOptions = EditorInfo.IME_ACTION_GO
+                      setSelectAllOnFocus(true)
+                      setOnEditorActionListener { _, _, _ ->
+                          load(text.toString()); clearFocus(); true
+                      }
+                  }
+                  top.addView(urlBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  top.addView(button("▢") { showTabs() })
+                  top.addView(button("⋮") { showMenu() })
+
+                  progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100; visibility = View.GONE
+                  }
+
+                  container = FrameLayout(this)
+
+                  val bottom = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setBackgroundColor(Color.parseColor("#F1F3F4"))
+                  }
+                  fun nav(label: String, action: () -> Unit) {
+                      bottom.addView(button(label, action), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  }
+                  nav("◀") { web()?.let { if (it.canGoBack()) it.goBack() } }
+                  nav("▶") { web()?.let { if (it.canGoForward()) it.goForward() } }
+                  nav("⟳") { web()?.reload() }
+                  nav("⌂") { load(home) }
+
+                  root.addView(top)
+                  root.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
+                  root.addView(container, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  root.addView(bottom)
+                  setContentView(root)
+              }
+
+              private fun button(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label
+                  setBackgroundColor(Color.TRANSPARENT)
+                  minimumWidth = dp(48)
+                  setOnClickListener { action() }
+              }
+
+              // ---------- Tabs ----------
+              private fun web(): WebView? = tabs.getOrNull(current)?.web
+
+              @SuppressLint("SetJavaScriptEnabled")
+              private fun newTab(url: String?) {
+                  val w = WebView(this)
+                  val tab = Tab(w)
+                  configure(w, tab)
+                  tabs.add(tab)
+                  switchTo(tabs.size - 1)
+                  if (url != null) w.loadUrl(url)
+              }
+
+              private fun switchTo(i: Int) {
+                  current = i
+                  container.removeAllViews()
+                  container.addView(tabs[i].web, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                  urlBar.setText(tabs[i].web.url ?: "")
+              }
+
+              private fun closeTab(i: Int) {
+                  val t = tabs.removeAt(i)
+                  t.web.destroy()
+                  if (tabs.isEmpty()) { newTab(home); return }
+                  switchTo(minOf(i, tabs.size - 1))
+              }
+
+              private fun showTabs() {
+                  val names = tabs.mapIndexed { i, t -> (if (i == current) "● " else "○ ") + t.title }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("ট্যাব (${tabs.size})")
+                      .setItems(names) { _, i -> switchTo(i) }
+                      .setPositiveButton("নতুন ট্যাব") { _, _ -> newTab(home) }
+                      .setNegativeButton("এই ট্যাব বন্ধ") { _, _ -> closeTab(current) }
+                      .show()
+              }
+
+              // ---------- Menu ----------
+              private fun showMenu() {
+                  val items = arrayOf(
+                      "নতুন ট্যাব",
+                      "ডেস্কটপ সাইট: " + if (desktopMode) "চালু" else "বন্ধ",
+                      "প্রাইভেট মোড: " + if (privateMode) "চালু" else "বন্ধ",
+                      "ট্র্যাকার ব্লক: " + if (blockTrackers) "চালু" else "বন্ধ",
+                      "সব ডেটা মুছুন (কুকি, ক্যাশ)",
+                      "পেজ শেয়ার করুন"
+                  )
+                  AlertDialog.Builder(this).setItems(items) { _, i ->
+                      when (i) {
+                          0 -> newTab(home)
+                          1 -> { desktopMode = !desktopMode; tabs.forEach { applyUa(it.web) }; web()?.reload() }
+                          2 -> { privateMode = !privateMode; tabs.forEach { applyPrivacy(it.web) }
+                                 toast("প্রাইভেট মোড " + if (privateMode) "চালু" else "বন্ধ") }
+                          3 -> { blockTrackers = !blockTrackers; toast("ট্র্যাকার ব্লক " + if (blockTrackers) "চালু" else "বন্ধ") }
+                          4 -> { wipeData(); toast("ডেটা মুছে ফেলা হয়েছে") }
+                          5 -> web()?.url?.let {
+                              startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                  type = "text/plain"; putExtra(Intent.EXTRA_TEXT, it)
+                              }, "শেয়ার"))
+                          }
+                      }
+                  }.show()
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+              // ---------- WebView setup ----------
+              private fun configure(w: WebView, tab: Tab) {
+                  w.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      setSupportMultipleWindows(false)
+                      builtInZoomControls = true
+                      displayZoomControls = false
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      mediaPlaybackRequiresUserGesture = true
+                      allowFileAccess = false
+                      allowContentAccess = false
+                  }
+                  applyUa(w)
+                  applyPrivacy(w)
+
+                  w.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
+                          if (blockTrackers) {
+                              val host = req.url.host ?: return null
+                              if (blocked.any { host == it || host.endsWith(".$it") }) {
+                                  return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                              }
+                          }
+                          return null
+                      }
+
+                      override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                          val s = req.url.scheme
+                          if (s == "http" || s == "https") return false
+                          try { startActivity(Intent(Intent.ACTION_VIEW, req.url)) } catch (_: Exception) {}
+                          return true
+                      }
+
+                      override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                          if (tabs.getOrNull(current)?.web === view && !urlBar.hasFocus()) urlBar.setText(url)
+                      }
+                  }
+
+                  w.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, p: Int) {
+                          if (tabs.getOrNull(current)?.web === view) {
+                              progress.progress = p
+                              progress.visibility = if (p in 1..99) View.VISIBLE else View.GONE
+                          }
+                      }
+                      override fun onReceivedTitle(view: WebView, title: String?) {
+                          tab.title = title ?: "Tab"
+                      }
+                  }
+
+                  w.setDownloadListener { url, ua, cd, mime, _ ->
+                      val req = DownloadManager.Request(Uri.parse(url)).apply {
+                          setMimeType(mime)
+                          addRequestHeader("User-Agent", ua)
+                          setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                          setDestinationInExternalPublicDir(
+                              Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, cd, mime)
+                          )
+                      }
+                      (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+                      toast("ডাউনলোড শুরু হয়েছে")
+                  }
+              }
+
+              private fun applyUa(w: WebView) {
+                  // WebView-এর ডিফল্ট UA থেকে "wv" চিহ্ন সরিয়ে সাধারণ Chrome-এর মতো করা হয়
+                  val base = WebSettings.getDefaultUserAgent(this)
+                      .replace("; wv", "").replace("Version/4.0 ", "")
+                  w.settings.userAgentString = if (desktopMode)
+                      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                      "Chrome/124.0.0.0 Safari/537.36"
+                  else base
+                  w.settings.useWideViewPort = true
+                  w.settings.loadWithOverviewMode = desktopMode
+              }
+
+              private fun applyPrivacy(w: WebView) {
+                  w.settings.cacheMode = if (privateMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                  w.settings.saveFormData = !privateMode
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(w, false)
+              }
+
+              private fun wipeData() {
+                  CookieManager.getInstance().removeAllCookies(null)
+                  CookieManager.getInstance().flush()
+                  WebStorage.getInstance().deleteAllData()
+                  web()?.clearCache(true)
+                  web()?.clearHistory()
+              }
+
+              // ---------- Navigation ----------
+              private fun load(input: String) {
+                  val t = input.trim()
+                  if (t.isEmpty()) return
+                  val url = when {
+                      t.startsWith("http://") || t.startsWith("https://") -> t
+                      t.contains(".") && !t.contains(" ") -> "https://$t"
+                      else -> "https://duckduckgo.com/?q=" + Uri.encode(t)
+                  }
+                  web()?.loadUrl(url)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  val w = web()
+                  when {
+                      w != null && w.canGoBack() -> w.goBack()
+                      tabs.size > 1 -> closeTab(current)
+                      else -> super.onBackPressed()
+                  }
+              }
+
+              override fun onDestroy() {
+                  if (privateMode) wipeData()
+                  tabs.forEach { it.web.destroy() }
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+
+      - name: Build
+        working-directory: MyBrowser
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyBrowser-apk
+          path: MyBrowser/app/build/outputs/apk/debug/app-debug.apk
